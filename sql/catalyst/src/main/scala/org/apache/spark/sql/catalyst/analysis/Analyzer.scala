@@ -1829,22 +1829,32 @@ class Analyzer(
     }
 
     /**
+     * Checks if the given function name parts match the expected unqualified function name,
+     * regardless of whether it's qualified or not.
+     * Handles: "count", "builtin.count", "system.builtin.count", "session.count", etc.
+     */
+    private def matchesFunctionName(nameParts: Seq[String], expectedName: String): Boolean = {
+      nameParts.lastOption.exists(_.equalsIgnoreCase(expectedName))
+    }
+
+    /**
      * Expands the matching attribute.*'s in `child`'s output.
      */
     def expandStarExpression(expr: Expression, child: LogicalPlan): Expression = {
       expr.transformUp {
         case f0: UnresolvedFunction if !f0.isDistinct &&
-          f0.nameParts.map(_.toLowerCase(Locale.ROOT)) == Seq("count") &&
+          matchesFunctionName(f0.nameParts, "count") &&
           isCountStarExpansionAllowed(f0.arguments) =>
           // Transform COUNT(*) into COUNT(1).
-          f0.copy(nameParts = Seq("count"), arguments = Seq(Literal(1)))
+          // Preserve the original qualification (if any) in the transformed node.
+          f0.copy(arguments = Seq(Literal(1)))
         case f1: UnresolvedFunction if containsStar(f1.arguments) =>
           // SPECIAL CASE: We want to block count(tblName.*) because in spark, count(tblName.*) will
           // be expanded while count(*) will be converted to count(1). They will produce different
           // results and confuse users if there are any null values. For count(t1.*, t2.*), it is
           // still allowed, since it's well-defined in spark.
           if (!conf.allowStarWithSingleTableIdentifierInCount &&
-              f1.nameParts == Seq("count") &&
+              matchesFunctionName(f1.nameParts, "count") &&
               f1.arguments.length == 1) {
             f1.arguments.foreach {
               case u: UnresolvedStar if u.isQualifiedByTable(child.output, resolver) =>
@@ -1992,8 +2002,13 @@ class Analyzer(
    * only performs simple existence check according to the function identifier to quickly identify
    * undefined functions without triggering relation resolution, which may incur potentially
    * expensive partition/schema discovery process in some cases.
-   * In order to avoid duplicate external functions lookup, the external function identifier will
-   * store in the local hash set externalFunctionNameSet.
+   *
+   * To avoid duplicate external catalog lookups, this rule maintains a per-plan cache of
+   * persistent function names (externalFunctionNameSet). Builtin and temporary functions are
+   * validated on every occurrence since they're fast in-memory lookups, but persistent functions
+   * are cached after the first validation to avoid repeated external catalog calls for the same
+   * function within a single plan.
+   *
    * @see [[ResolveFunctions]]
    * @see https://issues.apache.org/jira/browse/SPARK-19737
    */
@@ -2003,25 +2018,49 @@ class Analyzer(
 
       plan.resolveExpressionsWithPruning(_.containsAnyPattern(UNRESOLVED_FUNCTION)) {
         case f @ UnresolvedFunction(nameParts, _, _, _, _, _, _) =>
-          if (functionResolution.lookupBuiltinOrTempFunction(nameParts, Some(f)).isDefined) {
-            f
-          } else {
-            val CatalogAndIdentifier(catalog, ident) =
-              relationResolution.expandIdentifier(nameParts)
-            val fullName =
-              normalizeFuncName((catalog.name +: ident.namespace :+ ident.name).toImmutableArraySeq)
-            if (externalFunctionNameSet.contains(fullName)) {
+          // Lookup function type FIRST to determine if it exists and where it's located.
+          // This avoids calling CatalogAndIdentifier for builtin/temp functions which
+          // would fail for qualified names like system.builtin.abs.
+          val functionType = functionResolution.lookupFunctionType(nameParts, Some(f))
+
+          functionType match {
+            case FunctionType.Builtin | FunctionType.Temporary =>
+              // Builtin or temp function - no need to check catalog
               f
-            } else if (catalog.asFunctionCatalog.functionExists(ident)) {
-              externalFunctionNameSet.add(fullName)
+
+            case FunctionType.Persistent =>
+              // Persistent function - check if we've already validated it
+              val CatalogAndIdentifier(catalog, ident) =
+                relationResolution.expandIdentifier(nameParts)
+              val fullName = normalizeFuncName(
+                (catalog.name +: ident.namespace :+ ident.name).toImmutableArraySeq)
+
+              if (!externalFunctionNameSet.contains(fullName)) {
+                externalFunctionNameSet.add(fullName)
+              }
               f
-            } else {
-              val catalogPath = (catalog.name() +: catalogManager.currentNamespace).mkString(".")
+
+            case FunctionType.TableOnly =>
+              // Function exists ONLY in table registry - cannot be used in scalar context
+              throw QueryCompilationErrors.notAScalarFunctionError(nameParts.mkString("."), f)
+
+            case FunctionType.NotFound =>
+              // Function doesn't exist anywhere - throw UNRESOLVED_ROUTINE error
+              // For error reporting, try to determine the catalog path
+              val catalogPath = try {
+                val CatalogAndIdentifier(catalog, _) =
+                  relationResolution.expandIdentifier(nameParts)
+                (catalog.name +: catalogManager.currentNamespace).mkString(".")
+              } catch {
+                case _: Exception =>
+                  val currentCat = catalogManager.currentCatalog.name
+                  val currentNs = catalogManager.currentNamespace
+                  (currentCat +: currentNs).mkString(".")
+              }
               throw QueryCompilationErrors.unresolvedRoutineError(
                 nameParts,
                 Seq("system.builtin", "system.session", catalogPath),
                 f.origin)
-            }
           }
       }
     }
